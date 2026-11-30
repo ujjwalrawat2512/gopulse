@@ -1,168 +1,142 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
-	"sync"
+	"os"
+	"strconv"
+	"strings"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
-// LogEntry defines the structure for microservice log ingestion
 type LogEntry struct {
-	ID        int       `json:"id"`
+	ID        int64     `json:"id"`
 	Service   string    `json:"service"`
-	Level     string    `json:"level"` // INFO, WARN, ERROR
+	Level     string    `json:"level"`
 	Message   string    `json:"message"`
 	Timestamp time.Time `json:"timestamp"`
 }
 
-// ServiceStatus tracks health pulse of monitored microservices
 type ServiceStatus struct {
 	ServiceName string    `json:"service_name"`
-	Status      string    `json:"status"` // UP / DOWN
+	Status      string    `json:"status"`
 	LastChecked time.Time `json:"last_checked"`
 }
 
-// LogStore manages thread-safe in-memory state
-type LogStore struct {
-	mu       sync.RWMutex
-	logs     []LogEntry
-	statuses map[string]ServiceStatus
-	nextID   int
-}
-
-// Global thread-safe memory store
-var store = LogStore{
-	logs:     make([]LogEntry, 0),
-	statuses: make(map[string]ServiceStatus),
-	nextID:   1,
+type App struct {
+	db         *sql.DB
+	apiKey     string
+	services   map[string]string
+	httpClient *http.Client
 }
 
 func main() {
-	// Goroutine 1: Background worker running asynchronously for pulse checks
-	go backgroundHealthChecker()
-
-	// REST API Routes
-	http.HandleFunc("/api/logs", handleLogs)
-	http.HandleFunc("/api/health", handleHealth)
-	http.HandleFunc("/api/stats", handleStats)
-
-	fmt.Println("==================================================================")
-	fmt.Println("🚀 GoPulse Engine Running on http://localhost:8080")
-	fmt.Println("Endpoints:")
-	fmt.Println("  POST/GET  /api/logs   -> Ingest & View Service Telemetry Logs")
-	fmt.Println("  GET       /api/health -> Microservice Health Pulse Statuses")
-	fmt.Println("  GET       /api/stats  -> Real-Time Concurrency & Error Metrics")
-	fmt.Println("==================================================================")
-
-	if err := http.ListenAndServe(":8080", nil); err != nil {
-		log.Fatalf("Server failed to start: %v", err)
+	db, err := openDatabase(envOrDefault("GOPULSE_DB_PATH", "gopulse.db"))
+	if err != nil {
+		log.Fatalf("open database: %v", err)
 	}
+	defer db.Close()
+
+	app := &App{
+		db:         db,
+		apiKey:     envOrDefault("GOPULSE_API_KEY", "gopulse-demo-key"),
+		services:   loadHealthServices(),
+		httpClient: &http.Client{Timeout: 2 * time.Second},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", app.dashboard)
+	mux.HandleFunc("/api/logs", app.handleLogs)
+	mux.HandleFunc("/api/health", app.handleHealth)
+	mux.HandleFunc("/api/stats", app.handleStats)
+
+	port := envOrDefault("GOPULSE_PORT", "8080")
+	go app.backgroundHealthChecker(envDuration("GOPULSE_HEALTH_INTERVAL", 5*time.Second))
+
+	fmt.Printf("GoPulse engine running on http://localhost:%s\n", port)
+	log.Fatal((&http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}).ListenAndServe())
 }
 
-// Concurrency-safe POST / GET handler for logs
-func handleLogs(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	switch r.Method {
-	case http.MethodPost:
-		var entry LogEntry
-		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
-			http.Error(w, `{"error":"Invalid JSON payload"}`, http.StatusBadRequest)
-			return
-		}
-
-		// Mutex Write Lock: Ensures atomic ID allocation and append operation
-		store.mu.Lock()
-		entry.ID = store.nextID
-		entry.Timestamp = time.Now()
-		store.nextID++
-		store.logs = append(store.logs, entry)
-		store.mu.Unlock()
-
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status":  "SUCCESS",
-			"message": "Log ingested successfully",
-			"log":     entry,
-		})
-
-	case http.MethodGet:
-		// Mutex Read Lock: Concurrent reads allowed without blocking each other
-		store.mu.RLock()
-		defer store.mu.RUnlock()
-		json.NewEncoder(w).Encode(store.logs)
-
-	default:
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
+func openDatabase(path string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+
+	schema := `
+	CREATE TABLE IF NOT EXISTS logs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		service TEXT NOT NULL,
+		level TEXT NOT NULL,
+		message TEXT NOT NULL,
+		timestamp TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS service_status (
+		service_name TEXT PRIMARY KEY,
+		status TEXT NOT NULL,
+		last_checked TEXT NOT NULL
+	);`
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
-// GET handler for microservice health statuses
-func handleHealth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
-		return
+func envOrDefault(name, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+		return value
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	json.NewEncoder(w).Encode(store.statuses)
+	return fallback
 }
 
-// GET handler for system health metrics and error ratios
-func handleStats(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
-		return
+func envDuration(name string, fallback time.Duration) time.Duration {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-
-	errorCount := 0
-	warnCount := 0
-	infoCount := 0
-
-	for _, l := range store.logs {
-		switch l.Level {
-		case "ERROR":
-			errorCount++
-		case "WARN":
-			warnCount++
-		case "INFO":
-			infoCount++
-		}
+	seconds, err := strconv.Atoi(value)
+	if err != nil || seconds < 1 {
+		return fallback
 	}
-
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"total_logs_ingested": len(store.logs),
-		"error_count":         errorCount,
-		"warning_count":       warnCount,
-		"info_count":          infoCount,
-		"services_monitored":  len(store.statuses),
-		"engine_status":       "OPTIMAL",
-		"concurrency_model":   "Go Goroutines + sync.RWMutex",
-	})
+	return time.Duration(seconds) * time.Second
 }
 
-// Goroutine worker running concurrently in background
-func backgroundHealthChecker() {
-	services := []string{"auth-service", "payment-gateway", "order-processor", "notification-service"}
-	for {
-		for _, srv := range services {
-			time.Sleep(3 * time.Second)
-			store.mu.Lock()
-			store.statuses[srv] = ServiceStatus{
-				ServiceName: srv,
-				Status:      "UP",
-				LastChecked: time.Now(),
+func loadHealthServices() map[string]string {
+	services := map[string]string{
+		"auth-service":         "http://127.0.0.1:8081/health",
+		"payment-gateway":      "http://127.0.0.1:8082/health",
+		"order-processor":      "http://127.0.0.1:8083/health",
+		"notification-service": "http://127.0.0.1:8084/health",
+	}
+	if configured := strings.TrimSpace(os.Getenv("GOPULSE_HEALTH_SERVICES")); configured != "" {
+		services = make(map[string]string)
+		for _, item := range strings.Split(configured, ",") {
+			parts := strings.SplitN(item, "=", 2)
+			if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+				services[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
 			}
-			store.mu.Unlock()
 		}
 	}
+	return services
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
 }
