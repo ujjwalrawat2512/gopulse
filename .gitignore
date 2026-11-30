@@ -1,0 +1,9 @@
+# Local SQLite data and runtime files
+*.db
+*.db-shm
+*.db-wal
+*.exe
+
+# Python-generated files
+__pycache__/
+*.py[cod]

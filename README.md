@@ -1,72 +1,51 @@
 # GoPulse
 
-GoPulse is a Go REST application for collecting microservice telemetry, performing background HTTP health checks, calculating log statistics, and showing a live dashboard.
+GoPulse is a Go application for collecting microservice logs, checking HTTP
+service availability, storing monitoring data in SQLite, and displaying a
+live dashboard.
+
+## Features
+
+- Authenticated log ingestion and JSON validation
+- Persistent log and service-health records in SQLite
+- Periodic HTTP health probes
+- REST endpoints for logs, health status, and statistics
+- Browser dashboard with live refresh
+- Dockerfile for local container builds
+
+Health checks measure HTTP reachability and response status; they are not deep
+application or dependency diagnostics.
 
 ## Run locally
 
 ```powershell
-cd C:\Users\USER\gopulse
+Set-Location .\code
 go run .
 ```
 
-Open `http://localhost:8080`.
+Open <http://localhost:8080>.
 
-## Configuration
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `GOPULSE_PORT` | `8080` | HTTP server port |
-| `GOPULSE_DB_PATH` | `gopulse.db` | SQLite database file |
-| `GOPULSE_API_KEY` | `gopulse-demo-key` | API key for log ingestion |
-| `GOPULSE_HEALTH_INTERVAL` | `5` | Probe interval in seconds |
-| `GOPULSE_HEALTH_SERVICES` | Four demo URLs | Comma-separated `name=url` pairs |
-
-Example:
+## Test
 
 ```powershell
-$env:GOPULSE_API_KEY="class-viva-key"
-$env:GOPULSE_HEALTH_SERVICES="auth=http://localhost:8081/health,payments=http://localhost:8082/health"
-go run .
+Set-Location .\code
+go test ./...
 ```
-
-## API
-
-### POST `/api/logs`
-
-Requires `X-API-Key` or `Authorization: Bearer ...`.
-
-```json
-{
-  "service": "payment-gateway",
-  "level": "ERROR",
-  "message": "Payment request failed"
-}
-```
-
-Returns `201 Created`.
-
-### GET `/api/logs`
-
-Returns up to 500 most recent logs.
-
-### GET `/api/health`
-
-Returns persisted health status for each configured service.
-
-### GET `/api/stats`
-
-Returns log totals, level counts, monitored service count, and engine status.
 
 ## Docker
 
+Run these commands from `code\`:
+
 ```powershell
 docker build -t gopulse .
-docker run --rm -p 8080:8080 -v gopulse-data:/data -e GOPULSE_API_KEY=class-viva-key gopulse
+docker run --rm -p 8080:8080 -v gopulse-data:/data `
+  -e GOPULSE_API_KEY=replace-with-your-key gopulse
 ```
 
-## Tests
+See [code/README.md](code/README.md) for API routes and configuration.
 
-```powershell
-go test ./...
-go test -race ./...
-```
+## Deliverables
+
+- [Capstone presentation](presentation/GoPulse_Capstone_Presentation.pptx)
+- [Final report](report/GoPulse_Capstone_Final_Report.pdf)
+- [Application source and setup](code/)
